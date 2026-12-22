@@ -1,0 +1,13 @@
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+.adk/
+*.pyc
+*.db
+*.sqlite*
+*.pem
+*.key
+credentials.json
+*service-account*.json
