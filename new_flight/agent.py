@@ -1,15 +1,11 @@
-"""Drop-in agent.py: date-specific, one-way fares via SerpApi."""
+from google.adk.agents import Agent
 import json
 import os
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-from google.adk.agents.llm_agent import Agent
-
 
 def _fetch(params: dict, key: str) -> tuple[dict, str]:
     url = "https://serpapi.com/search.json?" + urlencode({**params, "api_key": key})
@@ -41,44 +37,13 @@ def _link(value):
     return None
 
 
-def search_current_fares(origin: str, destination: str, departure_date: str) -> dict:
-    """Search one-way economy flights for one adult, in USD.
-
-    Args:
-        origin: Exact three-letter departure airport code, for example DFW.
-        destination: Exact three-letter arrival airport code, for example CUN.
-        departure_date: Local departure date in YYYY-MM-DD format.
-    """
-    origin, destination = origin.strip().upper(), destination.strip().upper()
-    if (origin == destination or not re.fullmatch(r"[A-Z]{3}", origin)
-            or not re.fullmatch(r"[A-Z]{3}", destination)):
-        return {"status": "invalid_input", "reason": "Enter two distinct IATA airport codes."}
-    try:
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", departure_date):
-            raise ValueError
-        requested = date.fromisoformat(departure_date)
-    except ValueError:
-        return {"status": "invalid_input", "reason": "Use YYYY-MM-DD."}
-    # Reject dates already in the past everywhere, without rejecting a valid
-    # same-day date at an origin that is behind the server's timezone.
-    try:
-        earliest_today = datetime.now(ZoneInfo("Etc/GMT+12")).date()
-    except ZoneInfoNotFoundError:
-        from datetime import timedelta
-        earliest_today = datetime.now(timezone(timedelta(hours=-12))).date()
-    if requested < earliest_today:
-        return {"status": "invalid_input", "reason": "Departure date is in the past."}
-
-    key = os.getenv("SERPAPI_API_KEY", "").strip()
-    if not key:
-        return {"status": "provider_error", "reason": "missing_SERPAPI_API_KEY", "flights": []}
+def _search_day(origin, destination, departure_date, key):
     query = dict(engine="google_flights", departure_id=origin, arrival_id=destination,
                  outbound_date=departure_date, type=2, currency="USD", hl="en",
                  adults=1, travel_class=1, stops=2, sort_by=2, no_cache="true")
     data, err = _fetch(query, key)
     if err:
-        status = "no_results" if err == "no_results" else "provider_error"
-        return {"status": status, "reason": err, "flights": []}
+        return [], None, err
 
     ranked = {}
     for raw in (data.get("best_flights") or []) + (data.get("other_flights") or []):
@@ -96,7 +61,7 @@ def search_current_fares(origin: str, destination: str, departure_date: str) -> 
         identity = tuple((leg.get("flight_number"),
                           (leg.get("departure_airport") or {}).get("time"),
                           (leg.get("arrival_airport") or {}).get("id")) for leg in legs)
-        row = dict(flights=[dict(number=leg.get("flight_number"), airline=leg.get("airline"),
+        row = dict(departure_date=departure_date, flights=[dict(number=leg.get("flight_number"), airline=leg.get("airline"),
                                  departure=leg.get("departure_airport"),
                                  arrival=leg.get("arrival_airport")) for leg in legs],
                    stops=len(legs) - 1, search_price_usd=price,
@@ -106,9 +71,14 @@ def search_current_fares(origin: str, destination: str, departure_date: str) -> 
         if not existing or price < existing[0] or (price == existing[0] and token):
             ranked[identity] = (price, row, token)
 
-    chosen = sorted(ranked.values(), key=lambda x: x[0])[:10]
+    metadata = data.get("search_metadata") or {}
+    link = _link(metadata.get("google_flights_url"))
+    return [(price, row, token, query) for price, row, token in ranked.values()], link, ""
+
+
+def _check_booking_options(candidates, key):
     checked = 0
-    for _, row, token in chosen:
+    for _, row, token, query in candidates:
         if not token:
             row["check_reason"] = "no_booking_token"
             continue
@@ -119,6 +89,8 @@ def search_current_fares(origin: str, destination: str, departure_date: str) -> 
         quote, err = _fetch({**query, "booking_token": token}, key)
         if err:
             row["check_reason"] = err
+            if err in ("invalid_serpapi_key", "provider_rate_or_quota_limit"):
+                break
             continue
         offers = []
         for option in quote.get("booking_options") or []:
@@ -140,34 +112,114 @@ def search_current_fares(origin: str, destination: str, departure_date: str) -> 
         if not row.get("booking_link"):
             row["booking_link_note"] = "No direct click-through link was supplied for this quote."
 
-    metadata = data.get("search_metadata") or {}
-    flights = [row for _, row, _ in chosen]
-    flights.sort(key=lambda r: r["booking_price_usd"] or r["search_price_usd"])
+
+def _week_dates(week: str, today: date):
+    text = " ".join(week.lower().replace("_", " ").replace(",", " ").split())
+    if text == "this week":
+        return today, today + timedelta(days=6 - today.weekday())
+    if text == "next week":
+        start = today + timedelta(days=7 - today.weekday())
+        return start, start + timedelta(days=6)
+
+    text = re.sub(r"^(?:the )?(?:week )?(?:starting|starts|beginning|of|from)(?: on)? ", "", text)
+    match = re.fullmatch(r"([a-z]+)\.? *(\d{1,2})(?:st|nd|rd|th)?(?: (\d{4}))?", text)
+    if not match:
+        raise ValueError("Choose this week, next week, or a start date like Jan 15.")
+    name, day, year = match.groups()
+    months = "january february march april may june july august september october november december".split()
+    month = next((i for i, m in enumerate(months, 1) if name in (m, m[:3])), None)
+    if not month:
+        raise ValueError("Which month should the week start in?")
+    years = [int(year)] if year else range(today.year, today.year + 9)
+    for y in years:
+        try:
+            start = date(y, month, int(day))
+            end = start + timedelta(days=6)
+        except (ValueError, OverflowError):
+            continue
+        if start >= today:
+            return start, end
+    raise ValueError("Choose a valid start date today or later, such as Jan 15.")
+
+
+def search_flight_week(origin: str, destination: str, week: str) -> dict:
+    """Find the cheapest one-way economy flights for one adult in the requested week.
+
+    Args:
+        origin: Departure airport code, e.g. DFW.
+        destination: Arrival airport code, e.g. CUN.
+        week: User's exact week phrase, e.g. this week, next week, Dec 1 or Jan 15.
+    """
+    origin, destination = origin.strip().upper(), destination.strip().upper()
+    if (origin == destination or not re.fullmatch(r"[A-Z]{3}", origin)
+            or not re.fullmatch(r"[A-Z]{3}", destination)):
+        return {"status": "invalid_input", "reason": "Enter two distinct IATA airport codes."}
+    try:
+        start, end = _week_dates(week, date.today())
+    except ValueError as exc:
+        return {"status": "invalid_input", "reason": str(exc)}
+    days = (end - start).days + 1
+
+    key = os.getenv("SERPAPI_API_KEY", "").strip()
+    if not key:
+        return {"status": "provider_error", "reason": "missing_SERPAPI_API_KEY", "flights": []}
+
+    candidates, daily = [], []
+    for i in range(days):
+        current = (start + timedelta(days=i)).isoformat()
+        found, link, err = _search_day(origin, destination, current, key)
+        if err and err != "no_results":
+            daily.append({"date": current, "status": "provider_error", "reason": err})
+            if err in ("invalid_serpapi_key", "provider_rate_or_quota_limit"):
+                daily.extend({"date": (start + timedelta(days=j)).isoformat(),
+                              "status": "not_searched", "reason": err}
+                             for j in range(i + 1, days))
+                break
+            continue
+        candidates.extend(found)
+        daily.append({"date": current, "status": "results" if found else "no_results",
+                      "google_flights_search_link": link})
+
+    candidates.sort(key=lambda c: c[0])
+    incomplete = any(day["status"] in ("provider_error", "not_searched") for day in daily)
+    if not any(day.get("reason") in ("invalid_serpapi_key", "provider_rate_or_quota_limit") for day in daily):
+        _check_booking_options(candidates, key)
+    flights = [row for _, row, _, _ in candidates]
+    flights.sort(key=lambda r: (r["booking_price_usd"] or r["search_price_usd"], r["departure_date"]))
+    if incomplete:
+        status = "partial_results" if flights else "provider_error"
+    else:
+        status = "results" if flights else "no_results"
     return {
-        "status": "results" if flights else "no_results",
-        "searched_for": {"origin": origin, "destination": destination, "date": departure_date,
+        "status": status,
+        "selected_week": f"{start:%b %d, %Y} to {end:%b %d, %Y}",
+        "searched_for": {"origin": origin, "destination": destination,
+                         "start_date": start.isoformat(), "end_date": end.isoformat(),
                          "trip": "one_way", "cabin": "economy", "adults": 1, "currency": "USD"},
         "fetched_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "google_flights_search_link": _link(metadata.get("google_flights_url")),
-        "flights": flights,
+        "daily_status": daily,
+        "flights": flights[:10],
     }
 
 
 root_agent = Agent(
-    name="root_agent",
     model="gemini-3.5-flash",
-    description="Looks up current one-way fares from a flight data provider.",
+    name="flight_search_agent",
+    description="Find cheap one-way flights for the week the traveler chooses.",
     instruction=(
-        "This agent supports one-way economy fares for one adult in USD only. "
-        "Ask for exact airports and an explicit YYYY-MM-DD departure date when unclear. "
-        "Do not convert requests for round trips, different cabins, or parties into one-way quotes. "
-        "Call search_current_fares on every new supported request; never reuse chat prices. "
-        "Report only the tool's fares and exact dates, up to ten, without alternate airports or dates. "
-        "Give stops, prices, fare status and fetch time. If a booking option changed, show both amounts. "
-        "Keep not_rechecked results, label their price as a search quote, and do not claim checkout was verified. "
-        "Only show booking_link when supplied; label google_flights_search_link as a search link, never a booking link. "
-        "Do not invent a price or link. Report provider_error separately from no_results."
+        "Ask for missing airports. If the week is missing, ask: This week, next week, "
+        "or a week starting on a date like Jan 15? Never choose a random week. "
+        "For a follow-up week, reuse the previous route. Call search_flight_week once "
+        "with the user's week wording. Preserve any explicit year. Never add a year "
+        "or convert dates to numbers. Never ask for a specific date format. "
+        "This week means today through Sunday. Next week means Monday through Sunday. "
+        "A named date starts seven consecutive days. If invalid_input, ask for clarification. "
+        "On provider errors explain the failure, without inventing fares. "
+        "Show selected_week first. Show up to 10 returned flights in order with "
+        "dates, airlines, times, stops, USD prices and available links. "
+        "Label search quotes and booking options separately. Show both prices if changed. "
+        "Do not promise checkout prices or invent links. Distinguish search links "
+        "from booking links. Report failed or skipped days and provider errors."
     ),
-    tools=[search_current_fares],
+    tools=[search_flight_week],
 )
-
